@@ -7,7 +7,12 @@ namespace Game {
     /// Herda do gerador original e sobrescreve só o CalculateHeight.
     /// </summary>
     public class RealisticTerrainGenerator : TerrainContentsGenerator24 {
-        public RealisticTerrainGenerator(SubsystemTerrain subsystemTerrain) : base(subsystemTerrain) { }
+        public RealisticTerrainGenerator(SubsystemTerrain subsystemTerrain) : base(subsystemTerrain) {
+            // Etapa 2: pedras no fundo e nas margens. Ordem 450 = logo depois do GenerateSurface (400)
+            // e antes da grama (passo 4), então onde virar pedra a grama não nasce.
+            ChunkGenerationStep3.Add(new ChunkGenerationStep(450, GenerateRiverStones));
+            ChunkGenerationStep3.Sort((a, b) => a.GenerateOrder.CompareTo(b.GenerateOrder));
+        }
 
         // Transição suave (0 -> 1) sem quinas
         public static float RiverSmooth(float t) => t * t * (3f - 2f * t);
@@ -74,6 +79,74 @@ namespace Game {
             // -------------- FIM RIOS V2 --------------
 
             return Math.Clamp(64f + num19, 10f, 251f);
+        }
+
+        // ---------------- ETAPA 2: PEDRAS EM RIOS E LAGOS ----------------
+        // Fundo (água doce): cascalho em boa parte, com manchas de calcário.
+        // Margens (1 a 3 blocos acima da água): cascalho mais frequente rente à água,
+        // e raros afloramentos de calcário. Só troca terra comum (nunca areia, argila ou praia).
+        public virtual void GenerateRiverStones(TerrainChunk chunk) {
+            int oceanLevel = OceanLevel;
+            int scanStart = Math.Min(oceanLevel + 4, 254);
+            int floor = Math.Max(oceanLevel - 30, 1);
+            int gravel = GravelBlock.Index;
+            int limestone = LimestoneBlock.Index;
+
+            for (int i = 0; i < 16; i++) {
+                for (int j = 0; j < 16; j++) {
+                    // Terreno já sólido acima da faixa de interesse: coluna alta, ignora
+                    int top = chunk.GetCellContentsFast(i, scanStart, j);
+                    if (top != 0 && top != 18) {
+                        continue;
+                    }
+                    // Desce atravessando ar e água até o primeiro bloco sólido
+                    int y = scanStart;
+                    int contents = top;
+                    while (y > floor && (contents == 0 || contents == 18)) {
+                        y--;
+                        contents = chunk.GetCellContentsFast(i, y, j);
+                    }
+                    // Só mexe em terra comum (2); areia, argila, arenito etc. ficam como estão
+                    if (contents != 2) {
+                        continue;
+                    }
+                    bool submerged = y < oceanLevel && chunk.GetCellContentsFast(i, y + 1, j) == 18;
+                    int height = y - oceanLevel;
+                    if (!submerged && (height < 0 || height > 3)) {
+                        continue;
+                    }
+
+                    int x = chunk.Origin.X + i;
+                    int z = chunk.Origin.Y + j;
+
+                    // Só água doce: longe da costa (praias do mar já têm areia própria)
+                    if (CalculateOceanShoreDistance(x, z) < 15f) {
+                        continue;
+                    }
+
+                    float n = SimplexNoise.OctavedNoise(x + m_riversOffset.X + 1000f, z + m_riversOffset.Y - 1000f, 0.06f, 2, 2f, 0.5f);
+                    float lime = SimplexNoise.OctavedNoise(x + m_riversOffset.X - 2000f, z + m_riversOffset.Y + 2000f, 0.025f, 2, 2f, 0.5f);
+
+                    if (submerged) {
+                        int material = lime > 0.78f ? limestone : n > 0.40f ? gravel : 2;
+                        if (material != 2) {
+                            chunk.SetCellValueFast(i, y, j, Terrain.MakeBlockValue(material));
+                            // Em pontos mais "pedregosos" a camada de pedra tem 2 blocos
+                            if (n > 0.60f && y > 1 && chunk.GetCellContentsFast(i, y - 1, j) == 2) {
+                                chunk.SetCellValueFast(i, y - 1, j, Terrain.MakeBlockValue(material));
+                            }
+                        }
+                    }
+                    else {
+                        // Margem: quanto mais rente à água, maior a chance de cascalho
+                        float t = n + 0.2f * (1f - height / 3f);
+                        int material = lime > 0.80f ? limestone : t > 0.60f ? gravel : 2;
+                        if (material != 2) {
+                            chunk.SetCellValueFast(i, y, j, Terrain.MakeBlockValue(material));
+                        }
+                    }
+                }
+            }
         }
     }
 }
