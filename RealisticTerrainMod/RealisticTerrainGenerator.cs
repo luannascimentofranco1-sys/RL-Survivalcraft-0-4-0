@@ -12,10 +12,35 @@ namespace Game {
             // e antes da grama (passo 4), então onde virar pedra a grama não nasce.
             ChunkGenerationStep3.Add(new ChunkGenerationStep(450, GenerateRiverStones));
             ChunkGenerationStep3.Sort((a, b) => a.GenerateOrder.CompareTo(b.GenerateOrder));
+
+            // Relevo: a "turbulência" desloca o terreno em 3D e é o que cria buracos, arcos e
+            // pedaços flutuantes nas montanhas. Reduzida (original: força 55, frequência 0,03).
+            TGTurbulenceStrength = 16f;
+            TGTurbulenceFreq = 0.02f;
         }
 
         // Transição suave (0 -> 1) sem quinas
         public static float RiverSmooth(float t) => t * t * (3f - 2f * t);
+
+        // Ruído de cristas: cada oitava vira uma "crista" (1 - |2n-1|, elevada ao quadrado) e
+        // a oitava seguinte só aparece onde a anterior já era alta. Resultado: cristas nítidas
+        // ligadas por vales, em vez de morros arredondados. Retorna ~0..1.
+        public static float RidgedMultifractal(float x, float z, float frequency, int octaves, float lacunarity, float gain) {
+            float sum = 0f;
+            float norm = 0f;
+            float amp = 1f;
+            float weight = 1f;
+            for (int i = 0; i < octaves; i++) {
+                float n = 1f - MathF.Abs(2f * SimplexNoise.Noise(x * frequency, z * frequency) - 1f);
+                n = n * n * weight;
+                weight = MathUtils.Saturate(n * 2f);
+                sum += n * amp;
+                norm += amp;
+                frequency *= lacunarity;
+                amp *= gain;
+            }
+            return sum / norm;
+        }
 
         // Quantos blocos cada rio ganha em cada margem (2 = 4 blocos a mais de largura total)
         public float RiverExtraBlocks = 2f;
@@ -42,9 +67,27 @@ namespace Game {
             float f2 = (1f - num3) * SimplexNoise.OctavedNoise(x, z, 0.0017f / TGBiomeScaling, 2, 4f, 0.7f);
             float num7 = (1f - num6) * (1f - num3) * Squish(v, 1f - TGHillsPercentage, 1f - TGMountainsPercentage);
             float num8 = (1f - num6) * Squish(v, 1f - TGMountainsPercentage, 1f);
-            float num9 = 1f * SimplexNoise.OctavedNoise(x, z, TGHillsFrequency, TGHillsOctaves, 1.93f, TGHillsPersistence);
-            float amplitudeStep = MathUtils.Lerp(0.75f * TGMountainsDetailPersistence, 1.33f * TGMountainsDetailPersistence, f);
-            float num10 = 1.5f * SimplexNoise.OctavedNoise(x, z, TGMountainsDetailFreq, TGMountainsDetailOctaves, 1.98f, amplitudeStep) - 0.5f;
+
+            // ---------------- RELEVO V1 ----------------
+            // Colinas: antes era 1 oitava de ruído (bolhas todas iguais). Agora: 4 oitavas
+            // sobre um domínio levemente entortado, com um toque de cristas suaves.
+            float hwx = 40f * (2f * SimplexNoise.OctavedNoise(x + 300f, z, 0.006f, 2, 2f, 0.5f) - 1f);
+            float hwz = 40f * (2f * SimplexNoise.OctavedNoise(x, z + 300f, 0.006f, 2, 2f, 0.5f) - 1f);
+            float hillBase = SimplexNoise.OctavedNoise(x + hwx, z + hwz, 0.009f, 4, 2f, 0.45f);
+            float hillRidge = 1f - MathF.Abs(2f * SimplexNoise.OctavedNoise(x + hwx, z + hwz, 0.006f, 3, 2.1f, 0.5f) - 1f);
+            float num9 = MathUtils.Saturate(0.5f + 1.6f * (hillBase - 0.5f) + 0.35f * (hillRidge - 0.77f));
+
+            // Montanhas: massa de base + cristas e vales (ridged multifractal), com o domínio
+            // entortado. Antes era um ruído liso, que dava montanhas em "blocos arredondados".
+            float mwx = 60f * (2f * SimplexNoise.OctavedNoise(x + 900f, z, 0.003f, 2, 2f, 0.5f) - 1f);
+            float mwz = 60f * (2f * SimplexNoise.OctavedNoise(x, z + 900f, 0.003f, 2, 2f, 0.5f) - 1f);
+            float massif = SimplexNoise.OctavedNoise(x + mwx, z + mwz, 0.0022f, 3, 2f, 0.55f);
+            float num10 = MathUtils.Saturate(0.45f * massif + 0.80f * RidgedMultifractal(x + mwx, z + mwz, 0.003f, 3, 2.05f, 0.40f) - 0.22f);
+
+            // Micro-relevo: planícies deixam de ser régua (só no interior, longe do mar e das montanhas)
+            float inland = MathUtils.Saturate((num2 - 20f) / 60f);
+            float micro = (2f * SimplexNoise.OctavedNoise(x, z, 0.03f, 2, 2.1f, 0.5f) - 1f) * 1.2f * (1f - 0.7f * num8) * inland;
+            // -------------- FIM RELEVO V1 --------------
             float num13 = -50f * num5 + TGHeightBias;
             float num14 = MathUtils.Lerp(0f, 8f, f);
             float num15 = MathUtils.Lerp(0f, -6f, f2);
@@ -52,7 +95,7 @@ namespace Game {
             float num17 = TGMountainsStrength * num8 * num10;
 
             // Altura do terreno SEM rios (igual ao original)
-            float num18 = num13 + num14 + num15 + num17 + num16;
+            float num18 = num13 + num14 + num15 + num17 + num16 + micro;
 
             // ---------------- RIOS V3 ----------------
 
