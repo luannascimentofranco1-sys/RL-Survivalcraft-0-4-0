@@ -17,6 +17,17 @@ namespace Game {
         // Transição suave (0 -> 1) sem quinas
         public static float RiverSmooth(float t) => t * t * (3f - 2f * t);
 
+        // Quantos blocos cada rio ganha em cada margem (2 = 4 blocos a mais de largura total)
+        public float RiverExtraBlocks = 2f;
+
+        // Valor "assinado" do rio: 0 no centro, + de um lado e - do outro. Suave (sem quina),
+        // com meandros (domain warping). O módulo dele é a distância usada nos rios.
+        protected virtual float SignedRiver(float x, float z) {
+            float warpX = 140f * (2f * SimplexNoise.OctavedNoise(x + m_riversOffset.X + 7000f, z + m_riversOffset.Y, 0.004f, 2, 2f, 0.5f) - 1f);
+            float warpZ = 140f * (2f * SimplexNoise.OctavedNoise(x + m_riversOffset.X, z + m_riversOffset.Y + 7000f, 0.004f, 2, 2f, 0.5f) - 1f);
+            return 2f * SimplexNoise.OctavedNoise(x + warpX + m_riversOffset.X, z + warpZ + m_riversOffset.Y, 0.001f, 4, 2f, 0.5f) - 1f;
+        }
+
         public override float CalculateHeight(float x, float z) {
             float num = TGOceanSlope
                 + TGOceanSlopeVariation
@@ -43,54 +54,68 @@ namespace Game {
             // Altura do terreno SEM rios (igual ao original)
             float num18 = num13 + num14 + num15 + num17 + num16;
 
-            // ---------------- RIOS V2 ----------------
+            // ---------------- RIOS V3 ----------------
 
-            // 1) Domain warping: entorta o traçado (meandros)
-            float warpX = 140f * (2f * SimplexNoise.OctavedNoise(x + m_riversOffset.X + 7000f, z + m_riversOffset.Y, 0.004f, 2, 2f, 0.5f) - 1f);
-            float warpZ = 140f * (2f * SimplexNoise.OctavedNoise(x + m_riversOffset.X, z + m_riversOffset.Y + 7000f, 0.004f, 2, 2f, 0.5f) - 1f);
+            // 1) Posição em relação ao centro do rio: 0 = centro; sinal = lado da margem.
+            //    O traçado (meandros) é o mesmo da versão anterior.
+            float signedRiver = SignedRiver(x, z);
+            float riverDist = MathF.Abs(signedRiver);
 
-            // 2) Distância até o centro do rio (0 = meio do rio)
-            float riverDist = MathF.Abs(
-                2f * SimplexNoise.OctavedNoise(x + warpX + m_riversOffset.X, z + warpZ + m_riversOffset.Y, 0.001f, 4, 2f, 0.5f) - 1f
-            );
+            float channel = 0f;
+            float floodplain = 0f;
+            float bedHeight = 0f;
 
-            // 3) Largura variável
-            float widthNoise = SimplexNoise.OctavedNoise(x + m_riversOffset.X - 5000f, z + m_riversOffset.Y - 5000f, 0.0008f, 2, 2f, 0.5f);
-            float estuary = MathUtils.Saturate(1f - num2 / 500f);        // 1 perto do mar
-            float halfWidth = MathUtils.Lerp(0.010f, 0.026f, widthNoise)
-                * (1f + 1.5f * estuary)                                   // foz mais larga
-                * MathUtils.Lerp(1f, 0.6f, num8);                         // mais estreito nas montanhas
+            // Longe de qualquer rio (> 0,36) nada disso importa: pula o custo extra
+            if (riverDist < 0.36f) {
+                // 2) Gradiente local: quantas unidades do ruído valem 1 bloco AQUI.
+                //    (Medi: varia ~16x ao longo do rio, por isso uma distância fixa em unidades
+                //    do ruído dava rios de 1 a 20 blocos. Convertendo para blocos fica uniforme.)
+                float gx = (SignedRiver(x + 3f, z) - signedRiver) / 3f;
+                float gz = (SignedRiver(x, z + 3f) - signedRiver) / 3f;
+                float perBlock = MathUtils.Max(MathF.Sqrt(gx * gx + gz * gz), 0.0004f);
 
-            // 4) Perfis suaves
-            float channel = 1f - RiverSmooth(MathUtils.Saturate(riverDist / halfWidth));
-            float floodplain = 1f - RiverSmooth(MathUtils.Saturate(riverDist / (halfWidth * 3.5f)));
+                // 3) Alarga o rio em RiverExtraBlocks blocos de cada lado
+                float d = MathUtils.Max(0f, riverDist - RiverExtraBlocks * perBlock);
 
-            // 5) Leito: rios largos são mais fundos
-            float depthT = MathUtils.Saturate((halfWidth - 0.010f) / 0.030f);
-            float bedHeight = MathUtils.Lerp(-3f, -9f, depthT);
+                // 4) Largura variável
+                float widthNoise = SimplexNoise.OctavedNoise(x + m_riversOffset.X - 5000f, z + m_riversOffset.Y - 5000f, 0.0008f, 2, 2f, 0.5f);
+                float estuary = MathUtils.Saturate(1f - num2 / 500f);        // 1 perto do mar
+                float halfWidth = MathUtils.Lerp(0.010f, 0.026f, widthNoise)
+                    * (1f + 1.5f * estuary)                                   // foz mais larga
+                    * MathUtils.Lerp(1f, 0.6f, num8);                         // mais estreito nas montanhas
 
-            // 6) Margens só em terreno baixo; em terreno alto vira desfiladeiro
+                // 5) Perfis suaves: canal (água) e várzea (margens)
+                channel = 1f - RiverSmooth(MathUtils.Saturate(d / halfWidth));
+                floodplain = 1f - RiverSmooth(MathUtils.Saturate(d / (halfWidth * 3.5f)));
+
+                // 6) Leito: rios largos são mais fundos (-3 a -9 blocos do nível do mar)
+                float depthT = MathUtils.Saturate((halfWidth - 0.010f) / 0.030f);
+                bedHeight = MathUtils.Lerp(-3f, -9f, depthT);
+            }
+
+            // 7) Margens só em terreno baixo; em terreno alto vira desfiladeiro
             float lowland = 1f - MathUtils.Saturate((num18 - 2f) / 20f);
             float banks = MathUtils.Min(MathUtils.Lerp(num18, 1.5f, floodplain * 0.85f * lowland), num18);
 
-            // 7) Escava o canal
+            // 8) Escava o canal
             float num19 = MathUtils.Min(MathUtils.Lerp(banks, bedHeight, TGRiversStrength * channel), banks);
 
-            // -------------- FIM RIOS V2 --------------
+            // -------------- FIM RIOS V3 --------------
 
             return Math.Clamp(64f + num19, 10f, 251f);
         }
 
         // ---------------- ETAPA 2: PEDRAS EM RIOS E LAGOS ----------------
-        // Fundo (água doce): cascalho em boa parte, com manchas de calcário.
+        // Fundo (água doce): cascalho misturado com calcário.
         // Margens (1 a 3 blocos acima da água): cascalho mais frequente rente à água,
-        // e raros afloramentos de calcário. Só troca terra comum (nunca areia, argila ou praia).
+        // (também misturado com calcário). Só troca terra comum (nunca areia, argila ou praia).
         public virtual void GenerateRiverStones(TerrainChunk chunk) {
             int oceanLevel = OceanLevel;
             int scanStart = Math.Min(oceanLevel + 4, 254);
             int floor = Math.Max(oceanLevel - 30, 1);
             int gravel = GravelBlock.Index;
             int limestone = LimestoneBlock.Index;
+            bool[,] waterGrid = null; // calculada só quando necessário (ver BuildWaterGrid)
 
             for (int i = 0; i < 16; i++) {
                 for (int j = 0; j < 16; j++) {
@@ -124,11 +149,40 @@ namespace Game {
                         continue;
                     }
 
+                    // Margem só vale perto de água de verdade (até ~3 blocos). Sem isso, qualquer
+                    // planície rente ao nível do mar virava campo de cascalho.
+                    if (!submerged) {
+                        if (waterGrid == null) {
+                            waterGrid = BuildWaterGrid(chunk.Origin.X, chunk.Origin.Y, oceanLevel);
+                        }
+                        int gi = (i + 3) / 2;
+                        int gj = (j + 3) / 2;
+                        bool nearWater = false;
+                        for (int a = gi - 1; a <= gi + 1 && !nearWater; a++) {
+                            for (int b = gj - 1; b <= gj + 1; b++) {
+                                if (waterGrid[a, b]) {
+                                    nearWater = true;
+                                    break;
+                                }
+                            }
+                        }
+                        if (!nearWater) {
+                            continue;
+                        }
+                    }
+
                     float n = SimplexNoise.OctavedNoise(x + m_riversOffset.X + 1000f, z + m_riversOffset.Y - 1000f, 0.06f, 2, 2f, 0.5f);
                     float lime = SimplexNoise.OctavedNoise(x + m_riversOffset.X - 2000f, z + m_riversOffset.Y + 2000f, 0.025f, 2, 2f, 0.5f);
 
+                    // Mistura cascalho e calcário bloco a bloco. O sorteio depende só da posição (igual
+                    // entre chunks, sem emendas) e a proporção de calcário varia suavemente pela
+                    // região: de 15% a 50%.
+                    float limeShare = MathUtils.Lerp(0.15f, 0.50f, lime);
+                    float pick = SimplexNoise.Hash(unchecked((x * 73856093) ^ (z * 19349663) ^ m_seed));
+                    int stone = pick < limeShare ? limestone : gravel;
+
                     if (submerged) {
-                        int material = lime > 0.78f ? limestone : n > 0.40f ? gravel : 2;
+                        int material = n > 0.40f ? stone : 2;
                         if (material != 2) {
                             chunk.SetCellValueFast(i, y, j, Terrain.MakeBlockValue(material));
                             // Em pontos mais "pedregosos" a camada de pedra tem 2 blocos
@@ -140,13 +194,26 @@ namespace Game {
                     else {
                         // Margem: quanto mais rente à água, maior a chance de cascalho
                         float t = n + 0.2f * (1f - height / 3f);
-                        int material = lime > 0.80f ? limestone : t > 0.60f ? gravel : 2;
+                        int material = t > 0.60f ? stone : 2;
                         if (material != 2) {
                             chunk.SetCellValueFast(i, y, j, Terrain.MakeBlockValue(material));
                         }
                     }
                 }
             }
+        }
+
+        // Grade 11x11 (passo 2) cobrindo o chunk com 2 blocos de folga em cada lado.
+        // true = o terreno ali fica abaixo do nível do mar, ou seja, tem água.
+        // Usa só a função de altura, então é igual entre chunks vizinhos (sem emendas).
+        protected virtual bool[,] BuildWaterGrid(int originX, int originZ, int oceanLevel) {
+            bool[,] grid = new bool[11, 11];
+            for (int a = 0; a < 11; a++) {
+                for (int b = 0; b < 11; b++) {
+                    grid[a, b] = CalculateHeight(originX - 2 + 2 * a, originZ - 2 + 2 * b) < oceanLevel;
+                }
+            }
+            return grid;
         }
     }
 }
